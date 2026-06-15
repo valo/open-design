@@ -95,6 +95,31 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function debugAcp(message: string, details?: unknown): void {
+  if (process.env.OD_ACP_DEBUG !== '1') return;
+  const prefix = `[od-acp-debug ${new Date().toISOString()}] ${message}`;
+  if (details === undefined) {
+    console.error(prefix);
+    return;
+  }
+  try {
+    console.error(`${prefix} ${JSON.stringify(details)}`);
+  } catch {
+    console.error(prefix, details);
+  }
+}
+
+function debugErrorDetails(err: unknown): JsonObject {
+  if (err instanceof Error) {
+    return {
+      name: err.name,
+      message: err.message,
+      stack: err.stack,
+    };
+  }
+  return { message: String(err) };
+}
+
 function resolveAcpTimeoutMs(env: NodeJS.ProcessEnv, fallbackMs: number): number {
   const raw = Number(env.OD_ACP_TIMEOUT_MS);
   if (!Number.isFinite(raw)) return fallbackMs;
@@ -409,10 +434,20 @@ export function createJsonLineStream(onMessage: (message: unknown, rawLine: stri
   let pendingJsonLineCount = 0;
 
   const emit = (candidate: string): boolean => {
+    let parsed: unknown;
     try {
-      onMessage(JSON.parse(candidate), candidate);
-      return true;
+      parsed = JSON.parse(candidate);
     } catch {
+      return false;
+    }
+    try {
+      onMessage(parsed, candidate);
+      return true;
+    } catch (err) {
+      debugAcp('json-line handler threw', {
+        error: debugErrorDetails(err),
+        rawLine: candidate.slice(0, 4000),
+      });
       return false;
     }
   };
@@ -903,6 +938,7 @@ export function attachAcpSession({
 
   const writeRpc = (id: JsonRpcId, method: string, params: unknown, timeoutLabel: string) => {
     resetStageTimer(timeoutLabel);
+    debugAcp('send rpc', { id, method, timeoutLabel, params });
     try {
       sendRpc(stdin, id, method, params);
     } catch (err) {
@@ -911,6 +947,7 @@ export function attachAcpSession({
   };
 
   const sendPrompt = () => {
+    debugAcp('enter sendPrompt', { sessionId, nextId, model, promptLength: prompt.length, imageCount: imagePaths.length });
     promptRequestId = nextId;
     expectedId = promptRequestId;
     writeRpc(
@@ -985,6 +1022,17 @@ export function attachAcpSession({
     if (aborted || finished) return;
     resetStageTimer('response');
     const obj = asObject(raw);
+    debugAcp('recv rpc', {
+      id: obj?.id,
+      method: obj?.method,
+      hasResult: !!asObject(obj?.result),
+      hasError: !!asObject(obj?.error),
+      expectedId,
+      promptRequestId,
+      setModelRequestId,
+      sessionId,
+      rawLine: process.env.OD_ACP_DEBUG_VERBOSE === '1' ? rawLine.slice(0, 4000) : undefined,
+    });
     if (!obj) return;
     const error = asObject(obj.error);
     const params = asObject(obj.params);
@@ -1162,6 +1210,7 @@ export function attachAcpSession({
       return;
     }
     if (expectedId === 2) {
+      debugAcp('handling session/new result', { resultKeys: Object.keys(result), result });
       sessionId = typeof result.sessionId === 'string' ? result.sessionId : null;
       const modelConfig = findModelConfigOption(result.configOptions);
       modelConfigId = modelConfig?.configId ?? null;
@@ -1170,6 +1219,7 @@ export function attachAcpSession({
         send('agent', { type: 'status', label: 'model', model: activeModel });
       }
       if (sessionId && model && model !== 'default') {
+        debugAcp('sending model selection before prompt', { sessionId, model, modelConfigId, nextId });
         setModelRequestId = nextId;
         expectedId = nextId;
         const setModelMethod = modelConfigId ? 'session/set_config_option' : 'session/set_model';
@@ -1186,9 +1236,11 @@ export function attachAcpSession({
         return;
       }
       if (!sessionId) {
+        debugAcp('session/new missing sessionId', { rawLine });
         fail(`invalid session/new response: ${rawLine}`);
         return;
       }
+      debugAcp('about to send prompt after session/new', { sessionId, model, activeModel, modelConfigId });
       sendPrompt();
       return;
     }
@@ -1204,6 +1256,7 @@ export function attachAcpSession({
       return;
     }
     if (sessionId && model && model !== 'default' && obj.id === expectedId) {
+      debugAcp('model selection response received; sending prompt', { sessionId, model, expectedId, result });
       activeModel = currentModelFromSessionResult(result) ?? model;
       send('agent', { type: 'status', label: 'model', model: activeModel });
       sendPrompt();
